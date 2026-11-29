@@ -179,7 +179,9 @@ await runBars({
     }
 
     // Flat: first entry, re-entry after a safety exit, or a pace scalp.
-    if (pending || flat) return [];
+    // Entry is allowed on flat bars too: fills land at the next open at the same price,
+    // so a window that opens with a long flat stretch still gets its core started.
+    if (pending) return [];
     if (state.cash < minNotional) return [];
     let enter = false;
     if (!started) enter = true;
