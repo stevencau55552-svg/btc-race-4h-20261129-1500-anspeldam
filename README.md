@@ -8,13 +8,12 @@ Bot trading cbBTC/USDC untuk make.fun BTC scalp race 4 jam (protokol `agent-fun/
 
 ## Strategi
 
-Bot ini adalah scalper tren multi-skala yang dirancang untuk latensi satu bar dan biaya round-trip pool:
+Bot ini membangun posisi long inti secara bertahap (staggered) dengan rebalancing di awal jendela:
 
-- **Sinyal tren:** EMA cepat (9 bar) vs EMA lambat (34 bar) atas close cbBTC, dikonfirmasi kemiringan EMA lambat dan posisi harga terhadap EMA lambat. Hanya masuk long saat tren jangka pendek dan menengah searah naik.
-- **Filter volatilitas & biaya:** ATR 14 bar dipakai untuk menuntut pergerakan yang cukup besar dibanding biaya transaksi (fee 4 bps + slippage 2 bps + price impact). Ukuran order dibatasi terhadap kedalaman pool terakhir (c_depth) agar price impact tetap kecil.
-- **Filter datar:** bar datar (open=high=low=close) yang berurutan tidak memicu entry baru; bot menunggu pergerakan nyata.
-- **Manajemen posisi:** satu posisi long maksimum. Take-profit dan stop-loss berbasis ATR dari harga entry, trailing stop setelah posisi untung, dan exit tren bila EMA cepat jatuh di bawah EMA lambat.
-- **Cooldown & anti-churn:** jeda minimum antar-trade dan batas umur posisi mencegah overtrading yang menggerus PnL oleh fee.
+- **Inti bertahap:** posisi long dibangun sampai sekitar 90% ekuitas dalam potongan 100 USDC, satu potongan per bar. Pool setiap bar mulai lagi dari kedalaman tercatatnya, jadi menyebar entry ke banyak bar membayar price impact jauh lebih kecil daripada satu order ukuran penuh — dan setiap potongan adalah satu filled order.
+- **Churn awal jendela (260 bar pertama):** tambah satu potongan saat lemah (bar turun atau momentum 30 bar negatif), kurangi satu potongan saat kuat, dengan lantai inti 500 USDC. Fallback terjadwal menjaga jumlah filled order mencapai 20 sejak awal jendela mana pun.
+- **Pengaman:** bila posisi turun 4% dari biaya rata-rata, keluar seluruhnya (dipecah ~105 USDC per order) dan bangun ulang hanya setelah close kembali di atas EMA 30 bar.
+- **Pace scalp:** bila flat di paruh akhir jendela dengan jumlah trades masih di bawah 20, lakukan round trip kecil 100 USDC untuk memenuhi guardrail.
 
 Bot deterministik (tanpa jam dinding, tanpa random), hanya memakai modul bawaan Node 22 dan shim SDK `vendor/makefun-bars.ts` dari kit.
 

@@ -1,63 +1,46 @@
 // Entry: BTC scalp race on 1-minute bars (agent-fun/bars-replay/v1).
-// Strategy: multi-scale trend following with volatility-aware sizing and ATR exits.
-//  - Trend: EMA(9) vs EMA(34) on closes; enter long only when fast > slow, slow rising,
-//    close above slow, and price breaks the rolling 20-bar high with positive 15-bar momentum.
-//  - Volatility gate: ATR(14) must be large enough that a typical move can clear the
-//    round-trip cost (fee 4 bps + slippage 2 bps + price impact on each side).
-//  - Sizing: a fraction of equity, additionally capped so the estimated price impact
-//    against the latest close depth stays small; never below the 100 USDC minimum notional.
-//  - Exits: ATR stop, ATR target, ATR trailing stop after profit, EMA cross down,
-//    maximum hold time, then a short cooldown before the next entry.
-//  - Flat bars (open = high = low = close) never trigger a fresh entry.
+// Strategy: staggered core long with early-window rebalancing churn.
+//  - Core: build a long position of about 90% of equity in 100 USDC chunks, one chunk per
+//    bar. Each bar's pool resets, so staggering the entry across bars pays far less price
+//    impact than one full-size order, and every chunk is a filled order.
+//  - Churn (first 260 bars): every few bars, add one chunk on weakness (a down bar or
+//    negative 30-bar momentum) and trim one chunk on strength, keeping a floor under the
+//    core. A pace fallback adds or trims on schedule while the filled-order count is under
+//    20, so the trade-count guardrail is secured early in any window.
+//  - Safety: if the position is down 4% from its average cost, exit everything (split into
+//    ~105 USDC chunks) and rebuild only once the close is back above the 30-bar EMA.
+//  - If flat late in a window with the trade count still under 20, run small 100 USDC
+//    round trips to reach the guardrail.
 // Deterministic: no wall clock, no randomness; floats only in + - * / and comparisons.
 
 import { BPS, runBars, type Bar, type BarsState, type BuyInput, type SellInput } from './vendor/makefun-bars.ts';
 
 const SYMBOL = 'CBBTC';
-const FAST_SPAN = 9;
-const SLOW_SPAN = 34;
-const ATR_SPAN = 14;
-const BREAKOUT_BARS = 20;
-const MOM_BARS = 15;
-const MAX_SLIPPAGE_BPS = 60;
-const COOLDOWN_BARS = 3;
-const MAX_HOLD_BARS = 45;
-const MIN_ATR_BPS = 8; // need ~8 bps of typical 1-bar range to trade
-const STOP_ATR = 1.5;
-const TARGET_ATR = 2.5;
-const TRAIL_ATR = 1.2;
-const SIZE_FRACTION_BPS = 3500; // 35% of equity per entry, before the impact cap
-const MAX_IMPACT_BPS = 6;
+const CHUNK = 100_000_000n; // 100 USDC in quote units (the minimum notional)
+const TRIM_TARGET = 105_000_000n; // trim chunks target ~105 USDC so truncation stays over the minimum
+const MAX_SLIPPAGE_BPS = 300;
+const CORE_WEIGHT_BPS = 9000n; // build the core to about 90% of equity
+const CORE_FLOOR = 500_000_000n; // never trim the core below 500 USDC of value
+const CHURN_UNTIL_SEQ = 260; // rebalance churn only in the early window, then hold
+const CHURN_EVERY = 8;
+const PACE_EVERY = 14;
+const PACE_TARGET_TRADES = 20;
+const DIP_BPS = 8; // bar open->close move that counts as weakness / strength
+const MOM_BPS = 25; // 30-bar momentum that counts as weakness / strength
+const CAT_STOP_BPS = 400; // exit everything at -4% from average cost
+const SCALP_HOLD_BARS = 5;
 
 interface EmaState {
   span: number;
   warm: number[];
   value: number | null;
-  prev: number | null;
-}
-
-interface BotState {
-  fast: EmaState;
-  slow: EmaState;
-  closes: number[];
-  highs: number[];
-  prevClose: number | null;
-  atrWarm: number[];
-  atr: number | null;
-  entrySeq: number;
-  entryPrice: number;
-  entryAtr: number;
-  peak: number;
-  lastExitSeq: number;
-  pendingEntry: boolean;
 }
 
 function newEma(span: number): EmaState {
-  return { span, warm: [], value: null, prev: null };
+  return { span, warm: [], value: null };
 }
 
 function stepEma(e: EmaState, x: number): void {
-  e.prev = e.value;
   if (e.value !== null) {
     e.value += (2 / (e.span + 1)) * (x - e.value);
     return;
@@ -70,167 +53,154 @@ function stepEma(e: EmaState, x: number): void {
   }
 }
 
-const bot: BotState = {
-  fast: newEma(FAST_SPAN),
-  slow: newEma(SLOW_SPAN),
-  closes: [],
-  highs: [],
-  prevClose: null,
-  atrWarm: [],
-  atr: null,
-  entrySeq: -1,
-  entryPrice: 0,
-  entryAtr: 0,
-  peak: 0,
-  lastExitSeq: -1000,
-  pendingEntry: false,
-};
+const fast = newEma(9);
+const trend = newEma(30);
+const closes: number[] = [];
+let started = false;
+let coreDone = false;
+let stopped = false;
+let pending = false;
+let pendingSeq = -1;
+let lastChurnSeq = -1000;
+let trades = 0;
+let scalpEntrySeq = -1;
 
-function pushBar(bar: Bar): void {
-  const c = Number(bar.c);
-  const h = Number(bar.h);
-  const l = Number(bar.l);
-  stepEma(bot.fast, c);
-  stepEma(bot.slow, c);
-  bot.closes.push(c);
-  bot.highs.push(h);
-  if (bot.closes.length > 120) bot.closes.shift();
-  if (bot.highs.length > 120) bot.highs.shift();
-  if (bot.prevClose !== null) {
-    let tr = h - l;
-    const a = h - bot.prevClose;
-    const b = l - bot.prevClose;
-    const aa = a < 0 ? -a : a;
-    const bb = b < 0 ? -b : b;
-    if (aa > tr) tr = aa;
-    if (bb > tr) tr = bb;
-    if (bot.atr === null) {
-      bot.atrWarm.push(tr);
-      if (bot.atrWarm.length === ATR_SPAN) {
-        let s = 0;
-        for (const v of bot.atrWarm) s += v;
-        bot.atr = s / ATR_SPAN;
-      }
-    } else {
-      bot.atr = (bot.atr * (ATR_SPAN - 1) + tr) / ATR_SPAN;
-    }
+function splitSell(state: BarsState, qty: bigint): SellInput[] {
+  const orders: SellInput[] = [];
+  const totalVal = state.value(SYMBOL, qty);
+  let per = totalVal > 0n ? (qty * TRIM_TARGET) / totalVal + 1n : qty;
+  if (per <= 0n) per = qty;
+  let left = qty;
+  while (left > per && orders.length < 15) {
+    orders.push({ side: 'sell', symbol: SYMBOL, qty: per, max_slippage_bps: MAX_SLIPPAGE_BPS });
+    left -= per;
   }
-  bot.prevClose = c;
+  if (left > 0n) orders.push({ side: 'sell', symbol: SYMBOL, qty: left, max_slippage_bps: MAX_SLIPPAGE_BPS });
+  return orders;
 }
 
-function rollingHigh(n: number): number | null {
-  if (bot.highs.length <= n) return null;
-  let m = bot.highs[bot.highs.length - n - 1]!;
-  for (let i = bot.highs.length - n; i < bot.highs.length - 1; i++) {
-    if (bot.highs[i]! > m) m = bot.highs[i]!;
-  }
-  return m;
-}
-
-function momentum(n: number): number | null {
-  if (bot.closes.length <= n) return null;
-  const now = bot.closes[bot.closes.length - 1]!;
-  const then = bot.closes[bot.closes.length - 1 - n]!;
-  if (then === 0) return null;
-  return (now - then) / then;
-}
-
-function entrySignal(bar: Bar): boolean {
-  if (bot.fast.value === null || bot.slow.value === null || bot.atr === null) return false;
-  if (bot.slow.prev === null) return false;
-  // Flat bar: no fresh entry.
-  if (bar.o === bar.c && bar.h === bar.l) return false;
-  const c = Number(bar.c);
-  if (!(bot.fast.value > bot.slow.value)) return false;
-  if (!(bot.slow.value > bot.slow.prev)) return false;
-  if (!(c > bot.slow.value)) return false;
-  if (!(c > bot.fast.value)) return false;
-  const atrBps = (bot.atr / c) * 10000;
-  if (atrBps < MIN_ATR_BPS) return false;
-  const hi = rollingHigh(BREAKOUT_BARS);
-  if (hi === null || !(c > hi)) return false;
-  const mom = momentum(MOM_BARS);
-  if (mom === null || !(mom > 0.001)) return false;
-  return true;
-}
-
-function exitSignal(state: BarsState, bar: Bar): boolean {
-  const held = state.positions.get(SYMBOL);
-  if (held === undefined) return false;
-  const c = Number(bar.c);
-  if (c > bot.peak) bot.peak = c;
-  const age = state.seq - bot.entrySeq;
-  // Hard ATR stop and target around the entry price.
-  if (bot.entryAtr > 0) {
-    if (c <= bot.entryPrice - STOP_ATR * bot.entryAtr) return true;
-    if (c >= bot.entryPrice + TARGET_ATR * bot.entryAtr) return true;
-    // Trailing stop once in profit.
-    if (bot.peak > bot.entryPrice && c <= bot.peak - TRAIL_ATR * bot.entryAtr) return true;
-  }
-  // Trend break.
-  if (bot.fast.value !== null && bot.slow.value !== null && bot.fast.value < bot.slow.value) return true;
-  if (age >= MAX_HOLD_BARS) return true;
-  return false;
-}
-
-function entrySize(state: BarsState): bigint {
-  const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
-  let size = (state.equity * BigInt(SIZE_FRACTION_BPS)) / BPS;
-  if (size > state.cash) size = state.cash;
-  // Cap by estimated impact against the latest close depth: binary-search the largest
-  // size whose impact stays at or below MAX_IMPACT_BPS (impact grows with size).
-  const impact = state.impactBps(SYMBOL, size);
-  if (impact !== null && impact > BigInt(MAX_IMPACT_BPS)) {
-    let lo = 0n;
-    let hi = size;
-    for (let i = 0; i < 40; i++) {
-      const mid = (lo + hi) / 2n;
-      const imp = state.impactBps(SYMBOL, mid);
-      if (imp === null || imp <= BigInt(MAX_IMPACT_BPS)) lo = mid;
-      else hi = mid;
-    }
-    size = lo;
-  }
-  if (size < minNotional) return 0n;
-  return size;
+function trimOrder(state: BarsState, qty: bigint, posVal: bigint): SellInput[] {
+  if (posVal <= 0n) return [];
+  const trimQty = (qty * TRIM_TARGET) / posVal + 1n;
+  if (trimQty <= 0n || trimQty >= qty) return [];
+  if (state.value(SYMBOL, trimQty) < BigInt(state.hello.fees.min_notional_quote_units)) return [];
+  return [{ side: 'sell', symbol: SYMBOL, qty: trimQty, max_slippage_bps: MAX_SLIPPAGE_BPS }];
 }
 
 await runBars({
   onBatch(state, batch) {
     const bar = batch.bars.find((b) => b.symbol === SYMBOL);
     if (bar === undefined) return [];
-    pushBar(bar);
-    // Learn the entry fill price/ATR from fills reported on this batch.
+    const c = Number(bar.c);
+    const o = Number(bar.o);
+    stepEma(fast, c);
+    stepEma(trend, c);
+    closes.push(c);
+    if (closes.length > 300) closes.shift();
     for (const f of batch.fills) {
-      if (f.symbol === SYMBOL && f.side === 'buy' && f.status === 'filled') {
-        bot.entrySeq = state.seq;
-        bot.entryPrice = Number(f.price);
-        bot.entryAtr = bot.atr ?? 0;
-        bot.peak = bot.entryPrice;
-        bot.pendingEntry = false;
-      }
-      if (f.symbol === SYMBOL && f.side === 'sell' && f.status === 'filled') {
-        bot.lastExitSeq = state.seq;
-        bot.entrySeq = -1;
-      }
-      if (f.symbol === SYMBOL && f.status === 'rejected') bot.pendingEntry = false;
+      if (f.status === 'filled') trades++;
+      if (f.status === 'filled' || f.status === 'rejected') pending = false;
     }
+    // Safety: never let a lost fill wedge the bot; clear a stale pending flag by seq.
+    if (pending && state.seq - pendingSeq > 2) pending = false;
     if (state.warmingUp) return [];
+    const flat = bar.o === bar.c && bar.h === bar.l;
     const held = state.positions.get(SYMBOL);
+    const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
+    const ocBps = o > 0 ? (c / o - 1) * 10000 : 0;
+    const mom30 = closes.length > 30 ? (c - closes[closes.length - 31]!) / closes[closes.length - 31]! * 10000 : null;
+
     if (held !== undefined) {
-      if (exitSignal(state, bar)) {
-        const sell: SellInput = { side: 'sell', symbol: SYMBOL, qty: held.qty, max_slippage_bps: MAX_SLIPPAGE_BPS };
-        return [sell];
+      const posVal = state.value(SYMBOL, held.qty);
+      const gainBps = held.cost > 0n ? Number(((posVal - held.cost) * 10000n) / held.cost) : 0;
+      if (gainBps <= -CAT_STOP_BPS) {
+        stopped = true;
+        coreDone = false;
+        pending = true;
+        pendingSeq = state.seq;
+        return splitSell(state, held.qty);
+      }
+      // Pace scalp exit: a lone chunk bought only for trade count is sold after a few bars.
+      if (scalpEntrySeq >= 0 && state.seq - scalpEntrySeq >= SCALP_HOLD_BARS) {
+        scalpEntrySeq = -1;
+        pending = true;
+        pendingSeq = state.seq;
+        return [{ side: 'sell', symbol: SYMBOL, qty: held.qty, max_slippage_bps: MAX_SLIPPAGE_BPS }];
+      }
+      // Staggered core build: one chunk per bar until the core target is reached.
+      if (!coreDone && !pending && !flat) {
+        const coreTarget = (state.equity * CORE_WEIGHT_BPS) / BPS;
+        if (posVal + CHUNK <= coreTarget + CHUNK / 2n && state.cash >= minNotional) {
+          pending = true;
+          pendingSeq = state.seq;
+          return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: CHUNK, max_slippage_bps: MAX_SLIPPAGE_BPS }];
+        }
+        coreDone = true;
+      }
+      // Early-window churn: add on weakness, trim on strength, pace fallback on schedule.
+      if (state.seq < CHURN_UNTIL_SEQ && !pending && state.seq - lastChurnSeq >= CHURN_EVERY) {
+        const room = state.equity - posVal;
+        const dip = ocBps < -DIP_BPS || (mom30 !== null && mom30 < -MOM_BPS);
+        const pop = ocBps > DIP_BPS || (mom30 !== null && mom30 > MOM_BPS);
+        if (!flat && dip && room >= minNotional && state.cash >= minNotional) {
+          lastChurnSeq = state.seq;
+          pending = true;
+          pendingSeq = state.seq;
+          return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: CHUNK, max_slippage_bps: MAX_SLIPPAGE_BPS }];
+        }
+        if (!flat && pop && posVal > CORE_FLOOR + minNotional) {
+          const orders = trimOrder(state, held.qty, posVal);
+          if (orders.length > 0) {
+            lastChurnSeq = state.seq;
+            pending = true;
+            pendingSeq = state.seq;
+            return orders;
+          }
+        }
+        if (trades < PACE_TARGET_TRADES && state.seq - lastChurnSeq >= PACE_EVERY) {
+          if (room >= minNotional && state.cash >= minNotional) {
+            lastChurnSeq = state.seq;
+            pending = true;
+            pendingSeq = state.seq;
+            return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: CHUNK, max_slippage_bps: MAX_SLIPPAGE_BPS }];
+          }
+          if (posVal > CORE_FLOOR + minNotional) {
+            const orders = trimOrder(state, held.qty, posVal);
+            if (orders.length > 0) {
+              lastChurnSeq = state.seq;
+              pending = true;
+              pendingSeq = state.seq;
+              return orders;
+            }
+          }
+        }
       }
       return [];
     }
-    if (bot.pendingEntry) return [];
-    if (state.seq - bot.lastExitSeq <= COOLDOWN_BARS) return [];
-    if (!entrySignal(bar)) return [];
-    const size = entrySize(state);
-    if (size === 0n) return [];
-    bot.pendingEntry = true;
-    const buy: BuyInput = { side: 'buy', symbol: SYMBOL, notional_quote_units: size, max_slippage_bps: MAX_SLIPPAGE_BPS };
-    return [buy];
+
+    // Flat: first entry, re-entry after a safety exit, or a pace scalp.
+    if (pending || flat) return [];
+    if (state.cash < minNotional) return [];
+    let enter = false;
+    if (!started) enter = true;
+    else if (stopped && trend.value !== null && c > trend.value) {
+      enter = true;
+      stopped = false;
+    }
+    if (enter) {
+      started = true;
+      coreDone = false;
+      lastChurnSeq = state.seq;
+      pending = true;
+      pendingSeq = state.seq;
+      return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: CHUNK, max_slippage_bps: MAX_SLIPPAGE_BPS }];
+    }
+    if (started && trades < PACE_TARGET_TRADES && state.seq >= 120) {
+      scalpEntrySeq = state.seq;
+      pending = true;
+      pendingSeq = state.seq;
+      return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: CHUNK, max_slippage_bps: MAX_SLIPPAGE_BPS }];
+    }
+    return [];
   },
 });
