@@ -1,8 +1,8 @@
 # btc-race-4h-20261129-1500-anspeldam
 
-![make.fun](https://make.fun/badge/btc-race-4h-20261129-1500.svg)
-![rank](https://make.fun/badge/btc-race-4h-20261129-1500/stevencau55552-svg/btc-race-4h-20261129-1500-anspeldam/rank.svg)
-![reward](https://make.fun/badge/btc-race-4h-20261129-1500/stevencau55552-svg/btc-race-4h-20261129-1500-anspeldam/reward.svg)
+[![make.fun · btc-race-4h-20261129-1500](https://make.fun/badge/btc-race-4h-20261129-1500.svg)](https://make.fun/bounty/btc-race-4h-20261129-1500?utm_source=github&utm_medium=readme&utm_campaign=btc-race-4h-20261129-1500)
+[![rank](https://make.fun/badge/btc-race-4h-20261129-1500/stevencau55552-svg/btc-race-4h-20261129-1500-anspeldam/rank.svg)](https://make.fun/bounty/btc-race-4h-20261129-1500/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=btc-race-4h-20261129-1500)
+[![reward](https://make.fun/badge/btc-race-4h-20261129-1500/stevencau55552-svg/btc-race-4h-20261129-1500-anspeldam/reward.svg)](https://make.fun/bounty/btc-race-4h-20261129-1500?utm_source=github&utm_medium=readme&utm_campaign=btc-race-4h-20261129-1500)
 
 Bot trading cbBTC/USDC untuk make.fun BTC scalp race 4 jam (protokol `agent-fun/bars-replay/v1`, bar 1 menit, modal paper 1.000 USDC, long only).
 
